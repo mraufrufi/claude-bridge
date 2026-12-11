@@ -113,6 +113,10 @@ python3 -m venv .venv && .venv/bin/pip install anthropic
 
 The tests use a fake `claude` command (`tests/fake_claude.py`), so they spend nothing. The server tests use the official Anthropic SDK as the client.
 
+## Author
+
+Dr. Muhammad Rauf, [github.com/mraufrufi](https://github.com/mraufrufi).
+
 ## License
 
 MIT: anyone may use, copy, change, and share it, keeping the copyright notice. See [LICENSE](LICENSE). Using it with a Claude subscription is subject to Anthropic's terms for that subscription.

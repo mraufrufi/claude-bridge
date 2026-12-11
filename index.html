@@ -58,6 +58,9 @@ pre{margin:0;background:var(--bg);border:1px solid var(--line);border-radius:8px
 .note{font-size:14px;color:var(--soft);max-width:80ch}
 .gate{max-width:640px}
 .empty{color:var(--soft);font-size:15px}
+footer{border-top:1px solid var(--line);margin-top:8px}
+footer .band{display:flex;flex-wrap:wrap;gap:6px 20px;justify-content:space-between;font-size:14px;color:var(--soft)}
+footer a{color:var(--ink);font-weight:600}
 @media(max-width:860px){.work,.code{grid-template-columns:1fr}}
 @media(max-width:600px){.row{grid-template-columns:1fr 1fr}.row .check{grid-column:span 2}table{font-size:13px}th,td{padding:6px 4px}}
 </style>
@@ -122,6 +125,13 @@ pre{margin:0;background:var(--bg);border:1px solid var(--line);border-radius:8px
 </div>
 </div>
 </main>
+
+<footer>
+<div class="band">
+<span>Claude bridge, made by <b>Dr. Muhammad Rauf</b></span>
+<span><a href="https://github.com/mraufrufi/claude-bridge" target="_blank" rel="noopener">github.com/mraufrufi/claude-bridge</a> · MIT License</span>
+</div>
+</footer>
 
 <script>
 {
