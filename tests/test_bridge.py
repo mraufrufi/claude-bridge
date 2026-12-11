@@ -1,0 +1,200 @@
+"""Tests of claude-bridge with a fake `claude` command; no subscription used.
+
+    .venv/bin/python -m unittest discover -s tests
+
+The server tests use the official Anthropic Python SDK as the client, so they
+show that an application built on it works against the bridge unchanged.
+"""
+import json
+import os
+import sys
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+os.environ["CLAUDE_BRIDGE_CLAUDE"] = str(HERE / "fake_claude.py")
+sys.path.insert(0, str(HERE.parent))
+
+import anthropic  # noqa: E402
+
+import bridge  # noqa: E402
+
+TOKEN = "cbr-test-token"
+
+
+def user(text):
+    return [{"role": "user", "content": text}]
+
+
+class Plan(unittest.TestCase):
+    def body(self, **kw):
+        return {"model": "claude-opus-5-5", "max_tokens": 100, "messages": user("hi"), **kw}
+
+    def refused(self, body, words):
+        with self.assertRaises(bridge.Refused) as c:
+            bridge.plan(body)
+        self.assertEqual(c.exception.status, 400)
+        self.assertIn(words, c.exception.message)
+
+    def test_one_message_is_sent_as_it_is(self):
+        p = bridge.plan(self.body())
+        self.assertEqual(p["prompt"], "hi")
+        self.assertEqual(p["effort"], "medium")  # the API's default for Opus 5.5
+        self.assertIn("max_tokens not enforced", p["notes"])
+
+    def test_a_conversation_becomes_a_transcript(self):
+        msgs = [{"role": "user", "content": "a"}, {"role": "assistant", "content": [{"type": "thinking", "thinking": ""}, {"type": "text", "text": "b"}]},
+                {"role": "user", "content": [{"type": "text", "text": "c"}]}]
+        p = bridge.plan(self.body(messages=msgs))
+        self.assertIn("<user>\na\n</user>", p["prompt"])
+        self.assertIn("<assistant>\nb\n</assistant>", p["prompt"])
+        self.assertTrue(p["prompt"].endswith("Write only the reply."))
+
+    def test_what_cannot_be_faithful_is_refused(self):
+        self.refused(self.body(tools=[{"name": "x", "input_schema": {}}]), "tools are not supported")
+        self.refused(self.body(messages=[{"role": "user", "content": [{"type": "image", "source": {}}]}]), "'image'")
+        self.refused(self.body(messages=user("a") + [{"role": "assistant", "content": "pre"}]), "prefill")
+        self.refused(self.body(max_tokens=0), "max_tokens")
+        self.refused(self.body(output_config={"effort": "huge"}), "effort")
+
+    def test_ignored_settings_are_named(self):
+        p = bridge.plan(self.body(temperature=0.5, metadata={}, cache_control={"type": "ephemeral"}))
+        self.assertEqual(p["ignored"], ["cache_control", "metadata", "temperature"])
+
+    def test_the_command_uses_only_the_named_model_and_no_tools(self):
+        args = bridge.command(bridge.plan(self.body(system="be brief", output_config={"effort": "low"})))
+        self.assertEqual(args[args.index("--model") + 1], "claude-opus-5-5")
+        self.assertEqual(args[args.index("--tools") + 1], "")
+        self.assertEqual(args[args.index("--effort") + 1], "low")
+        self.assertEqual(args[args.index("--system-prompt") + 1], "be brief")
+        env = bridge.environment()
+        self.assertEqual(env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1")
+        self.assertNotIn("ANTHROPIC_API_KEY", env)
+
+
+class Stops(unittest.TestCase):
+    def test_a_stop_sequence_split_across_pieces_is_found(self):
+        s = bridge.Stopper(["END"])
+        out = s.feed("abcE") + s.feed("NDxyz") + s.flush()
+        self.assertEqual(out, "abc")
+        self.assertEqual(s.hit, "END")
+
+    def test_text_without_stops_passes_whole(self):
+        s = bridge.Stopper([])
+        self.assertEqual(s.feed("ab") + s.feed("cd") + s.flush(), "abcd")
+
+
+class Server(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = bridge.serve(0, 2, 30, token=TOKEN)
+        cls.url = f"http://127.0.0.1:{cls.server.server_address[1]}"
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.client = anthropic.Anthropic(base_url=cls.url, api_key=TOKEN, max_retries=0)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+
+    def post(self, body, headers=None, host=None):
+        h = {"x-api-key": TOKEN, "content-type": "application/json", **(headers or {})}
+        if host:
+            h["host"] = host
+        req = urllib.request.Request(self.url + "/v1/messages", json.dumps(body).encode(), h)
+        try:
+            with urllib.request.urlopen(req) as r:
+                return r.status, json.loads(r.read()), dict(r.headers)
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read()), dict(e.headers)
+
+    def test_a_message_through_the_sdk(self):
+        m = self.client.messages.create(model="claude-opus-5-5", max_tokens=100, messages=user("hello"))
+        self.assertEqual(m.content[-1].text, "echo:hello")
+        self.assertEqual(m.content[0].type, "thinking")
+        self.assertEqual(m.stop_reason, "end_turn")
+        self.assertEqual(m.usage.output_tokens, 7)
+        self.assertEqual(m.model, "claude-opus-5-5")
+
+    def test_a_stream_through_the_sdk(self):
+        with self.client.messages.stream(model="claude-sonnet-5-5", max_tokens=100, messages=user("streamed")) as s:
+            pieces = list(s.text_stream)
+            final = s.get_final_message()
+        self.assertEqual("".join(pieces), "echo:streamed")
+        self.assertGreater(len(pieces), 1)
+        self.assertEqual(final.stop_reason, "end_turn")
+
+    def test_stop_sequences_in_both_modes(self):
+        m = self.client.messages.create(model="claude-opus-5-5", max_tokens=100, messages=user("one STOP two"), stop_sequences=["STOP"])
+        self.assertEqual(m.content[-1].text, "echo:one ")
+        self.assertEqual((m.stop_reason, m.stop_sequence), ("stop_sequence", "STOP"))
+        with self.client.messages.stream(model="claude-opus-5-5", max_tokens=100, messages=user("one STOP two"), stop_sequences=["STOP"]) as s:
+            text = "".join(s.text_stream)
+            final = s.get_final_message()
+        self.assertEqual(text, "echo:one ")
+        self.assertEqual(final.stop_reason, "stop_sequence")
+
+    def test_json_schema_output(self):
+        schema = {"type": "object", "properties": {"answer": {"type": "integer"}}, "required": ["answer"], "additionalProperties": False}
+        m = self.client.messages.create(model="claude-opus-5-5", max_tokens=100, messages=user("x"),
+                                        output_config={"format": {"type": "json_schema", "schema": schema}})
+        self.assertEqual(json.loads(m.content[-1].text), {"answer": 42})
+
+    def test_a_usage_limit_is_a_rate_limit_error(self):
+        with self.assertRaises(anthropic.RateLimitError) as c:
+            self.client.messages.create(model="claude-opus-5-5", max_tokens=100, messages=user("LIMIT"))
+        self.assertIn("usage limit", str(c.exception))
+        with self.assertRaises(anthropic.RateLimitError):
+            with self.client.messages.stream(model="claude-opus-5-5", max_tokens=100, messages=user("LIMIT")) as s:
+                list(s.text_stream)
+
+    def test_a_refusal_is_a_reply_with_stop_reason_refusal(self):
+        m = self.client.messages.create(model="claude-opus-5-5", max_tokens=100, messages=user("REFUSE"))
+        self.assertEqual((m.stop_reason, m.content), ("refusal", []))
+        self.assertEqual(m.stop_details.category, "cyber")
+        with self.client.messages.stream(model="claude-opus-5-5", max_tokens=100, messages=user("REFUSE")) as s:
+            self.assertEqual("".join(s.text_stream), "")
+            final = s.get_final_message()
+        self.assertEqual(final.stop_reason, "refusal")
+
+    def test_a_reply_that_called_another_model_is_refused(self):
+        with self.assertRaises(anthropic.InternalServerError) as c:
+            self.client.messages.create(model="claude-opus-5-5", max_tokens=100, messages=user("OTHER"))
+        self.assertIn("not only claude-opus-5-5", str(c.exception))
+
+    def test_tools_are_a_bad_request(self):
+        with self.assertRaises(anthropic.BadRequestError):
+            self.client.messages.create(model="claude-opus-5-5", max_tokens=100, messages=user("x"),
+                                        tools=[{"name": "t", "description": "d", "input_schema": {"type": "object"}}])
+
+    def test_models_list(self):
+        ids = [m.id for m in self.client.models.list()]
+        self.assertEqual(ids, ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"])
+
+    def test_a_wrong_token_or_a_foreign_host_is_refused(self):
+        status, body, _ = self.post({"model": "m", "max_tokens": 1, "messages": user("x")}, {"x-api-key": "wrong"})
+        self.assertEqual((status, body["error"]["type"]), (401, "authentication_error"))
+        status, body, _ = self.post({"model": "m", "max_tokens": 1, "messages": user("x")}, host="evil.example:80")
+        self.assertEqual((status, body["error"]["type"]), (403, "permission_error"))
+
+    def test_headers_say_what_was_ignored(self):
+        status, body, headers = self.post({"model": "claude-opus-5-5", "max_tokens": 5, "messages": user("x"), "temperature": 1})
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["x-bridge-ignored"], "temperature")
+        self.assertIn("max_tokens not enforced", headers["x-bridge-notes"])
+        self.assertTrue(headers["request-id"].startswith("req_bridge_"))
+
+    def test_the_page_holds_no_token_and_the_log_records_calls(self):
+        with urllib.request.urlopen(self.url + "/") as r:
+            self.assertNotIn(TOKEN, r.read().decode())
+        self.client.messages.create(model="claude-haiku-5-5", max_tokens=10, messages=user("logged"))
+        req = urllib.request.Request(self.url + "/bridge/log", headers={"x-api-key": TOKEN})
+        calls = json.loads(urllib.request.urlopen(req).read())["calls"]
+        self.assertTrue(any(c["prompt"] == "logged" and c["status"] == "ok" for c in calls))
+
+
+if __name__ == "__main__":
+    unittest.main()

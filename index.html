@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Claude bridge</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+/* VOICE work: a local test console, quiet and exact
+   IDEA a switchboard: one line in from your app, one line out to Claude
+   PICTURE the live exchange itself: prompt on the left, the reply arriving on the right
+   COLOUR stone ground, black ink, white panels, brick for the one action and for errors
+   TYPE Schibsted Grotesk throughout, monospace for code and replies
+   LAYOUT status strip; compose beside reply; call log; code for your app */
+:root{color-scheme:light dark;--bg:light-dark(#e7e4df,#171513);--ink:light-dark(#141210,#ece8e2);--soft:light-dark(#5e5850,#a8a097);--panel:light-dark(#ffffff,#221f1c);--line:light-dark(#cfc9c0,#3a3530);--brick:#c8371e;--ok:light-dark(#1d6b3a,#6fd08f)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.5 "Schibsted Grotesk",system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(18px,3vw,36px) max(4vw,16px);max-width:1280px;margin:0 auto}
+h1{font-size:clamp(32px,4vw,44px);line-height:1.05;letter-spacing:-.02em;margin:0}
+h2{font-size:22px;letter-spacing:-.01em;margin:0 0 10px}
+.top{display:flex;flex-wrap:wrap;gap:12px 24px;align-items:end;justify-content:space-between}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chip{background:var(--panel);border:1px solid var(--line);border-radius:99px;padding:5px 12px;font-size:14px;white-space:nowrap}
+.chip b{font-weight:600}
+.chip.warn{border-color:var(--brick);color:var(--brick)}
+.work{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:16px;margin-top:20px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px}
+label{display:block;font-size:14px;font-weight:600;margin:0 0 4px}
+.row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:12px}
+select,textarea,input{width:100%;font:16px/1.4 inherit;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:9px 10px}
+textarea{resize:vertical;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:15px}
+select:focus-visible,textarea:focus-visible,input:focus-visible,button:focus-visible{outline:2px solid var(--brick);outline-offset:2px}
+.check{display:flex;align-items:center;gap:8px;min-height:44px;font-weight:600;font-size:14px}
+.check input{width:20px;height:20px;accent-color:var(--brick)}
+.actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
+button{min-height:44px;padding:0 18px;border-radius:8px;border:1px solid var(--ink);background:var(--panel);color:var(--ink);font:600 15px inherit;cursor:pointer}
+button.go{background:var(--brick);border-color:var(--brick);color:#fff}
+button:disabled{opacity:.5;cursor:default}
+.reply{min-height:260px;white-space:pre-wrap;font:15px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;overflow-wrap:anywhere}
+.reply.err{color:var(--brick)}
+.meta{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:14px;color:var(--soft);border-top:1px solid var(--line);margin-top:12px;padding-top:10px}
+.meta span{white-space:nowrap}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:14px}
+th,td{text-align:left;vertical-align:top;padding:8px;border-bottom:1px solid var(--line)}
+th{color:var(--soft);font-weight:600}
+td.n{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+td.t{max-width:28ch;overflow-wrap:anywhere}
+.bad{color:var(--brick);font-weight:600}
+.good{color:var(--ok);font-weight:600}
+pre{margin:0;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:12px;overflow-x:auto;font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
+.code{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.codehead{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px}
+.codehead button{min-height:36px;padding:0 12px;font-size:14px}
+.note{font-size:14px;color:var(--soft);max-width:80ch}
+.gate{max-width:640px}
+.empty{color:var(--soft);font-size:15px}
+@media(max-width:860px){.work,.code{grid-template-columns:1fr}}
+@media(max-width:600px){.row{grid-template-columns:1fr 1fr}.row .check{grid-column:span 2}table{font-size:13px}th,td{padding:6px 4px}}
+</style>
+</head>
+<body>
+
+<div class="band" id="gate" hidden>
+<div class="panel gate">
+<h1>Claude bridge</h1>
+<p>Open this page with the bridge token after <code>#</code>, as printed when the bridge starts:<br><code>http://127.0.0.1:8787/#cbr-…</code></p>
+<p>Or paste the token (it is in <code>~/.config/claude-bridge/token</code>):</p>
+<p id="bad" class="bad" hidden>That token is not this bridge's token. Use the one in <code>~/.config/claude-bridge/token</code>.</p>
+<form id="tokform"><input id="tok" autocomplete="off" placeholder="cbr-…" aria-label="Bridge token"><div class="actions"><button class="go" type="submit">Open</button></div></form>
+</div>
+</div>
+
+<main id="app" hidden>
+<div class="band">
+<div class="top">
+<h1>Claude bridge</h1>
+<div class="chips" id="chips"><span class="chip">connecting…</span></div>
+</div>
+
+<div class="work">
+<form class="panel" id="form">
+<div class="row">
+<div><label for="model">Model</label><select id="model"><option>claude-opus-5-5</option><option>claude-sonnet-5-5</option><option>claude-haiku-5-5</option></select></div>
+<div><label for="effort">Effort</label><select id="effort"><option value="">model default</option><option>low</option><option>medium</option><option>high</option><option>xhigh</option><option>max</option></select></div>
+<label class="check" for="stream"><input type="checkbox" id="stream" checked> Stream</label>
+</div>
+<label for="system">System prompt</label>
+<textarea id="system" rows="3" placeholder="Optional"></textarea>
+<label for="prompt" style="margin-top:12px">Message</label>
+<textarea id="prompt" rows="8" required>Explain in two sentences what a prompt injection is.</textarea>
+<div class="actions"><button class="go" id="send" type="submit">Send</button><button type="button" id="stop" disabled>Stop</button></div>
+</form>
+<section class="panel" aria-live="polite">
+<h2>Reply</h2>
+<div class="reply" id="reply"><span class="empty">The reply appears here as it is written.</span></div>
+<div class="meta" id="meta"></div>
+</section>
+</div>
+</div>
+
+<div class="band">
+<h2>Calls</h2>
+<div class="panel scroll">
+<table>
+<thead><tr><th>Time</th><th>Model</th><th>Status</th><th class="n">Seconds</th><th class="n">In</th><th class="n">Out</th><th>Message</th><th>Reply</th></tr></thead>
+<tbody id="log"><tr><td colspan="8" class="empty">No calls yet. Calls from your applications appear here too.</td></tr></tbody>
+</table>
+</div>
+<p class="note">Kept in the bridge's memory only, the last 200 calls; nothing is written to disk.</p>
+</div>
+
+<div class="band">
+<h2>Use it from your application</h2>
+<p class="note">Any app that uses the Anthropic SDK can point at the bridge. Text, system prompts, streaming, stop sequences, effort and JSON-schema output work. Tools, images and prefill are refused with a 400; <code>max_tokens</code> is not enforced. For your own testing on this machine only.</p>
+<div class="code">
+<div><div class="codehead"><b>Python</b><button type="button" data-copy="py">Copy</button></div><pre id="py"></pre></div>
+<div><div class="codehead"><b>curl</b><button type="button" data-copy="sh">Copy</button></div><pre id="sh"></pre></div>
+</div>
+</div>
+</main>
+
+<script>
+{
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
+let token = '';
+try { token = location.hash.slice(1) || sessionStorage.getItem('bridge-token') || ''; } catch (e) { token = location.hash.slice(1); }
+if (location.hash) history.replaceState(null, '', location.pathname);
+let ctrl = null, timer = null;
+
+function start() {
+  try { sessionStorage.setItem('bridge-token', token); } catch (e) {}
+  $('gate').hidden = true; $('app').hidden = false;
+  const base = location.origin;
+  $('py').textContent = `import anthropic\n\nclient = anthropic.Anthropic(\n    base_url="${base}",\n    api_key="${token}",\n)\nmessage = client.messages.create(\n    model="claude-opus-5-5",\n    max_tokens=1024,\n    messages=[{"role": "user", "content": "Hello"}],\n)\nprint(message.content[-1].text)`;
+  $('sh').textContent = `curl ${base}/v1/messages \\\n  -H "x-api-key: ${token}" \\\n  -H "anthropic-version: 2023-06-01" \\\n  -H "content-type: application/json" \\\n  -d '{"model": "claude-opus-5-5", "max_tokens": 1024,\n       "messages": [{"role": "user", "content": "Hello"}]}'`;
+  clearInterval(timer); refresh(); timer = setInterval(refresh, 3000);
+}
+
+const headers = () => ({'x-api-key': token, 'content-type': 'application/json', 'anthropic-version': '2023-06-01'});
+
+async function refresh() {
+  try {
+    const [s, l] = await Promise.all([fetch('/bridge/status', {headers: headers()}), fetch('/bridge/log', {headers: headers()})]);
+    if (s.status === 401) { clearInterval(timer); token = ''; try { sessionStorage.removeItem('bridge-token'); } catch (e) {} $('app').hidden = true; $('gate').hidden = false; $('bad').hidden = false; return; }
+    const st = await s.json(), lg = await l.json();
+    const rl = st.rate_limit;
+    const reset = rl && rl.resetsAt ? new Date(rl.resetsAt * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) : null;
+    const limit = rl ? `<span class="chip ${rl.status === 'allowed' ? '' : 'warn'}">Limit (${esc(rl.rateLimitType || '')}): <b>${esc(rl.status)}</b>${reset ? `, resets ${esc(reset)}` : ''}</span>` : '<span class="chip">Limit: not known until the first call</span>';
+    $('chips').innerHTML = `<span class="chip">Running <b>${st.running}</b> of ${st.parallel}</span><span class="chip">Waiting <b>${st.waiting}</b></span>${limit}`;
+    const rows = lg.calls.map(c => {
+      const u = c.usage || {};
+      const inTok = (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
+      const cls = c.status === 'ok' ? 'good' : (/error|left/.test(c.status) ? 'bad' : '');
+      return `<tr><td class="n">${esc(new Date(c.at * 1000).toLocaleTimeString())}</td><td>${esc(c.model)}${c.stream ? ' (stream)' : ''}</td><td class="${cls}">${esc(c.status)}</td><td class="n">${c.seconds ?? ''}</td><td class="n">${c.usage ? inTok.toLocaleString() : ''}</td><td class="n">${c.usage ? (u.output_tokens || 0).toLocaleString() : ''}</td><td class="t">${esc(c.prompt.slice(0, 120))}</td><td class="t">${esc(c.reply.slice(0, 160))}</td></tr>`;
+    }).join('');
+    $('log').innerHTML = rows || '<tr><td colspan="8" class="empty">No calls yet. Calls from your applications appear here too.</td></tr>';
+  } catch (e) {
+    $('chips').innerHTML = '<span class="chip warn">The bridge is not answering</span>';
+  }
+}
+
+async function send(ev) {
+  ev.preventDefault();
+  const body = {model: $('model').value, max_tokens: 4096, stream: $('stream').checked,
+                messages: [{role: 'user', content: $('prompt').value}]};
+  if ($('system').value.trim()) body.system = $('system').value;
+  if ($('effort').value) body.output_config = {effort: $('effort').value};
+  const out = $('reply'); out.className = 'reply'; out.textContent = ''; $('meta').textContent = '';
+  $('send').disabled = true; $('stop').disabled = false;
+  ctrl = new AbortController();
+  const t0 = performance.now();
+  try {
+    const r = await fetch('/v1/messages', {method: 'POST', headers: headers(), body: JSON.stringify(body), signal: ctrl.signal});
+    if (!r.ok) { const e = await r.json(); throw new Error(`${r.status} ${e.error?.type}: ${e.error?.message}`); }
+    let usage = {}, stop = '', model = '';
+    if (body.stream) {
+      const reader = r.body.getReader(), dec = new TextDecoder();
+      let buf = '';
+      for (;;) {
+        const {value, done} = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, {stream: true});
+        let i;
+        while ((i = buf.indexOf('\n\n')) >= 0) {
+          const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
+          const line = chunk.split('\n').find(x => x.startsWith('data: '));
+          if (!line) continue;
+          const e = JSON.parse(line.slice(6));
+          if (e.type === 'message_start') { usage = {...e.message.usage}; model = e.message.model; }
+          if (e.type === 'content_block_delta' && e.delta.type === 'text_delta') out.textContent += e.delta.text;
+          if (e.type === 'message_delta') { usage = {...usage, ...e.usage}; stop = e.delta.stop_reason; }
+          if (e.type === 'error') throw new Error(`${e.error.type}: ${e.error.message}`);
+        }
+      }
+    } else {
+      const m = await r.json();
+      out.textContent = m.content.filter(b => b.type === 'text').map(b => b.text).join('');
+      usage = m.usage || {}; stop = m.stop_reason; model = m.model;
+    }
+    const secs = ((performance.now() - t0) / 1000).toFixed(1);
+    const inTok = (usage.input_tokens || 0) + (usage.cache_read_input_tokens || 0) + (usage.cache_creation_input_tokens || 0);
+    $('meta').innerHTML = `<span>${esc(model)}</span><span>stop: ${esc(stop)}</span><span>${secs} s</span><span>${inTok.toLocaleString()} in / ${(usage.output_tokens || 0).toLocaleString()} out tokens</span>`;
+  } catch (e) {
+    if (e.name !== 'AbortError') { out.className = 'reply err'; out.textContent = e.message; }
+  } finally {
+    $('send').disabled = false; $('stop').disabled = true; ctrl = null; refresh();
+  }
+}
+
+$('form').addEventListener('submit', send);
+$('stop').addEventListener('click', () => ctrl && ctrl.abort());
+$('tokform').addEventListener('submit', e => { e.preventDefault(); token = $('tok').value.trim(); if (token) start(); });
+document.querySelectorAll('[data-copy]').forEach(b => b.addEventListener('click', async () => {
+  try { await navigator.clipboard.writeText($(b.dataset.copy).textContent); b.textContent = 'Copied'; }
+  catch (e) { b.textContent = 'Select and copy'; }
+  setTimeout(() => { b.textContent = 'Copy'; }, 1500);
+}));
+if (token) start(); else $('gate').hidden = false;
+}
+</script>
+</body>
+</html>
