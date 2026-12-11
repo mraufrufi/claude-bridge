@@ -115,7 +115,7 @@ The tests use a fake `claude` command (`tests/fake_claude.py`), so they spend no
 
 ## Author
 
-Dr. Muhammad Rauf, [github.com/mraufrufi](https://github.com/mraufrufi).
+Dr. Muhammad Rauf: [mrauf.me](https://mrauf.me/), [github.com/mraufrufi](https://github.com/mraufrufi).
 
 ## License
 
