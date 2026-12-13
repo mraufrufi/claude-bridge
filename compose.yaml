@@ -8,14 +8,15 @@ services:
     # Your machine only: never publish on 0.0.0.0.
     ports:
       - "127.0.0.1:8787:8787"
-    # CLAUDE_CODE_OAUTH_TOKEN, from `claude setup-token`. Never commit .env.
+    # CLAUDE_CODE_OAUTH_TOKEN, from `claude setup-token`, and CLAUDE_BRIDGE_TOKEN if you
+    # choose your own bridge token (python3 bridge.py --new-token). Never commit .env.
     env_file: .env
     environment:
       - CLAUDE_BRIDGE_PARALLEL=${CLAUDE_BRIDGE_PARALLEL:-2}
       # Host names other containers may use for the bridge (see compose.override.example.yaml).
       - CLAUDE_BRIDGE_ALLOW_HOSTS=${CLAUDE_BRIDGE_ALLOW_HOSTS:-}
     command: ["sh", "-c", "exec python3 bridge.py --host 0.0.0.0 --port 8787 --parallel $${CLAUDE_BRIDGE_PARALLEL}"]
-    # The same token file as the bridge run directly: one token, in ~/.config/claude-bridge/token.
+    # The same token file as the bridge run directly, used when CLAUDE_BRIDGE_TOKEN is not set.
     volumes:
       - ${HOME}/.config/claude-bridge:/data
     read_only: true

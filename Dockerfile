@@ -12,7 +12,8 @@ RUN apt-get update \
 WORKDIR /app
 COPY bridge.py index.html ./
 
-# The bridge token lives in the /data volume, so it survives restarts.
+# The bridge token: CLAUDE_BRIDGE_TOKEN from .env if set, otherwise the token file
+# in the /data volume (made on the first start), so it survives restarts.
 ENV CLAUDE_BRIDGE_TOKEN_FILE=/data/token \
     DISABLE_AUTOUPDATER=1 \
     PYTHONUNBUFFERED=1

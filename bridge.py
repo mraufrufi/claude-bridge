@@ -3,23 +3,27 @@
 by Claude Code with your Claude subscription. For testing your own
 applications locally; not a service for other people and not a product.
 
-    python3 bridge.py [--port 8787] [--parallel 2]
+    python3 bridge.py [--port 8787] [--parallel 2] [--timeout 600] [--allow-host NAME]
 
 Point an application at it as if it were the Anthropic API:
 
     ANTHROPIC_BASE_URL=http://127.0.0.1:8787  ANTHROPIC_API_KEY=<the bridge token>
 
-The token is created on first start in ~/.config/claude-bridge/token and
-printed at start. The web page at http://127.0.0.1:8787/ sends prompts and
+The token is CLAUDE_BRIDGE_TOKEN (environment or .env) if set, otherwise one
+made on first start in ~/.config/claude-bridge/token; `--new-token` prints a
+new one. It is printed at start. The web page at http://127.0.0.1:8787/ sends prompts and
 shows every call; open it with the token after `#`, as printed at start.
+--allow-host lets an application in another container call the API by the
+bridge's container name (the page stays on 127.0.0.1).
 
 Supported: text messages (several turns are given to Claude as a transcript),
 `system`, `stream`, `stop_sequences`, `output_config.effort`,
-`output_config.format` (JSON schema), and client tools with `tool_choice`
-(answered through structured output, returned as `tool_use` blocks). Refused
-with a 400: server tools, images, documents, and assistant prefill. Not enforced: `max_tokens`. Ignored:
-sampling settings, caching, metadata. Each response says what was ignored in
-the header `x-bridge-ignored`.
+`output_config.format` (JSON schema), and your own tools with `tool_choice`:
+the reply is structured output, returned as `tool_use` blocks; the bridge
+never runs a tool. Refused with a 400: server tools, images, documents,
+assistant prefill, and tools with `output_config.format`. Not enforced:
+`max_tokens`. Ignored: sampling settings, caching, metadata. Each response
+says what was ignored in the header `x-bridge-ignored`.
 
 Standard library only.
 """
@@ -49,6 +53,7 @@ IGNORED = ("temperature", "top_p", "top_k", "metadata", "cache_control", "servic
            "inference_geo", "container", "context_management", "mcp_servers", "fallbacks", "betas")
 KNOWN = {"model", "max_tokens", "messages", "system", "stream", "stop_sequences", "output_config", "tools", "tool_choice", *IGNORED}
 TOOL_NAME = re.compile(r"^[a-zA-Z0-9_-]{1,128}$")
+TOKEN_CHARS = re.compile(r"^[A-Za-z0-9._~-]{16,256}$")
 HOST_NAME = re.compile(r"^[a-zA-Z0-9]([a-zA-Z0-9.-]{0,251}[a-zA-Z0-9])?$")
 
 
@@ -466,8 +471,8 @@ def stop_filtered(events, p: dict):
 # ---------------------------------------------------------------------------
 
 class Bridge:
-    def __init__(self, token: str, parallel: int, timeout: float, hosts: tuple[str, ...] = ()):
-        self.token, self.timeout, self.hosts = token, timeout, hosts
+    def __init__(self, token: str, parallel: int, timeout: float, hosts: tuple[str, ...] = (), token_source: str = "given"):
+        self.token, self.timeout, self.hosts, self.token_source = token, timeout, hosts, token_source
         self.slots = threading.BoundedSemaphore(parallel)
         self.parallel = parallel
         self.log = collections.deque(maxlen=200)
@@ -520,7 +525,8 @@ class Handler(BaseHTTPRequestHandler):
             self.refuse(Refused(403, "permission_error", f"requests must be addressed to one of: {names}"))
             return False
         if not self.authorized():
-            self.refuse(Refused(401, "authentication_error", "invalid x-api-key: use the bridge token (~/.config/claude-bridge/token)"))
+            self.refuse(Refused(401, "authentication_error", "invalid x-api-key: use the bridge token (CLAUDE_BRIDGE_TOKEN in .env, "
+                                                             "or ~/.config/claude-bridge/token when that is not set)"))
             return False
         return True
 
@@ -557,7 +563,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/bridge/status":
             b = self.bridge
             return self.send_json(200, {"parallel": b.parallel, "running": b.running, "waiting": b.waiting,
-                                        "rate_limit": b.rate_limit, "since": b.started, "calls": len(b.log)})
+                                        "rate_limit": b.rate_limit, "since": b.started, "calls": len(b.log),
+                                        "hosts": list(b.hosts)})
         if path == "/bridge/log":
             with self.bridge.lock:
                 return self.send_json(200, {"calls": list(self.bridge.log)})
@@ -700,15 +707,50 @@ def token_file() -> Path:
     return Path(os.environ.get("CLAUDE_BRIDGE_TOKEN_FILE", Path.home() / ".config" / "claude-bridge" / "token"))
 
 
-def load_token() -> str:
+def new_token() -> str:
+    return "cbr-" + secrets.token_urlsafe(32)
+
+
+def env_file_value(name: str, path: Path = HERE / ".env") -> str | None:
+    """One setting from the .env file next to bridge.py, for runs outside Docker
+    (Docker passes .env in itself). Only this setting is read from the file."""
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        key, sep, value = line.strip().removeprefix("export ").partition("=")
+        if sep and key.strip() == name:
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                value = value[1:-1]
+            return value or None
+    return None
+
+
+def check_token(token: str, where: str) -> str:
+    if not TOKEN_CHARS.match(token):
+        raise SystemExit(f"{where}: the bridge token must be 16 to 256 characters of letters, digits and - _ . ~ "
+                         f"(make one with: python3 bridge.py --new-token)")
+    return token
+
+
+def load_token() -> tuple[str, str]:
+    """The bridge token and where it came from: CLAUDE_BRIDGE_TOKEN in the
+    environment or in .env if set, otherwise the token file (made on first start)."""
+    if os.environ.get("CLAUDE_BRIDGE_TOKEN"):
+        return check_token(os.environ["CLAUDE_BRIDGE_TOKEN"].strip(), "CLAUDE_BRIDGE_TOKEN"), "CLAUDE_BRIDGE_TOKEN in the environment or .env"
+    value = env_file_value("CLAUDE_BRIDGE_TOKEN")
+    if value:
+        return check_token(value, f"CLAUDE_BRIDGE_TOKEN in {HERE / '.env'}"), "CLAUDE_BRIDGE_TOKEN in .env"
     path = token_file()
     if path.exists():
-        return path.read_text().strip()
+        return path.read_text().strip(), str(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    token = "cbr-" + secrets.token_urlsafe(24)
+    token = new_token()
     path.touch(mode=0o600)
     path.write_text(token + "\n")
-    return token
+    return token, str(path)
 
 
 def allowed_hosts(names: list[str]) -> tuple[str, ...]:
@@ -725,7 +767,8 @@ def allowed_hosts(names: list[str]) -> tuple[str, ...]:
 
 def serve(port: int, parallel: int, timeout: float, token: str | None = None, host: str = "127.0.0.1",
           hosts: tuple[str, ...] = ()) -> ThreadingHTTPServer:
-    bridge = Bridge(token or load_token(), parallel, timeout, hosts)
+    token, source = (token, "given") if token else load_token()
+    bridge = Bridge(token, parallel, timeout, hosts, source)
     handler = type("BoundHandler", (Handler,), {"bridge": bridge})
     server = ThreadingHTTPServer((host, port), handler)
     server.daemon_threads = True
@@ -735,19 +778,26 @@ def serve(port: int, parallel: int, timeout: float, token: str | None = None, ho
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--port", type=int, default=8787)
+    ap.add_argument("--port", type=int, default=8787, help="default 8787")
     ap.add_argument("--host", default="127.0.0.1", choices=["127.0.0.1", "0.0.0.0"],
                     help="0.0.0.0 only inside a container whose port is published on 127.0.0.1")
-    ap.add_argument("--parallel", type=int, default=2, help="Claude Code calls at once (they share your subscription's limits)")
-    ap.add_argument("--timeout", type=float, default=600, help="seconds before a call is stopped")
-    ap.add_argument("--allow-host", action="append", default=[os.environ.get("CLAUDE_BRIDGE_ALLOW_HOSTS", "")],
-                    help="another host name API calls may use, such as the bridge's container name for an "
-                         "application in another container (repeatable; also CLAUDE_BRIDGE_ALLOW_HOSTS, comma-separated)")
+    ap.add_argument("--parallel", type=int, default=2, help="Claude Code calls at once, default 2 (they share your subscription's limits)")
+    ap.add_argument("--timeout", type=float, default=600, help="seconds before a call is stopped, default 600")
+    ap.add_argument("--allow-host", action="append", metavar="NAME", default=[os.environ.get("CLAUDE_BRIDGE_ALLOW_HOSTS", "")],
+                    help="another host name API calls may be addressed to, such as claude-bridge for an application "
+                         "in another container; the page stays on 127.0.0.1 (repeatable; also "
+                         "CLAUDE_BRIDGE_ALLOW_HOSTS, comma-separated)")
+    ap.add_argument("--new-token", action="store_true",
+                    help="print a new random token to put in .env as CLAUDE_BRIDGE_TOKEN, and exit")
     args = ap.parse_args()
+    if args.new_token:
+        print(f"CLAUDE_BRIDGE_TOKEN={new_token()}")
+        return
     server = serve(args.port, args.parallel, args.timeout, host=args.host, hosts=allowed_hosts(args.allow_host))
     url = f"http://127.0.0.1:{args.port}"
     print(f"claude-bridge on {url}  (page: {url}/#{server.bridge.token})\n"
           f"  ANTHROPIC_BASE_URL={url}\n  ANTHROPIC_API_KEY={server.bridge.token}\n"
+          f"  token from {server.bridge.token_source}\n"
           f"  for your own testing on this machine only", flush=True)
     if server.bridge.hosts:
         print(f"  API calls also accepted for: {', '.join(server.bridge.hosts)}", flush=True)

@@ -53,6 +53,9 @@ td.t{max-width:28ch;overflow-wrap:anywhere}
 .good{color:var(--ok);font-weight:600}
 pre{margin:0;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:12px;overflow-x:auto;font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
 .code{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.code .wide{grid-column:1/-1}
+.urls{margin:8px 0 16px;padding-left:20px}
+.urls li{margin:4px 0}
 .codehead{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px}
 .codehead button{min-height:36px;padding:0 12px;font-size:14px}
 .note{font-size:14px;color:var(--soft);max-width:80ch}
@@ -71,8 +74,8 @@ footer a{color:var(--ink);font-weight:600}
 <div class="panel gate">
 <h1>Claude bridge</h1>
 <p>Open this page with the bridge token after <code>#</code>, as printed when the bridge starts:<br><code>http://127.0.0.1:8787/#cbr-…</code></p>
-<p>Or paste the token (it is in <code>~/.config/claude-bridge/token</code>):</p>
-<p id="bad" class="bad" hidden>That token is not this bridge's token. Use the one in <code>~/.config/claude-bridge/token</code>.</p>
+<p>Or paste the token: <code>CLAUDE_BRIDGE_TOKEN</code> in the bridge's <code>.env</code> if you set one, otherwise the one in <code>~/.config/claude-bridge/token</code>.</p>
+<p id="bad" class="bad" hidden>That token is not this bridge's token. Use <code>CLAUDE_BRIDGE_TOKEN</code> from <code>.env</code> if it is set, otherwise the one in <code>~/.config/claude-bridge/token</code>.</p>
 <form id="tokform"><input id="tok" autocomplete="off" placeholder="cbr-…" aria-label="Bridge token"><div class="actions"><button class="go" type="submit">Open</button></div></form>
 </div>
 </div>
@@ -118,10 +121,14 @@ footer a{color:var(--ink);font-weight:600}
 
 <div class="band">
 <h2>Use it from your application</h2>
-<p class="note">Any app that uses the Anthropic SDK can point at the bridge. Text, system prompts, streaming, stop sequences, effort, JSON-schema output and your own tools work. Server tools, images and prefill are refused with a 400; <code>max_tokens</code> is not enforced. For your own testing on this machine only.</p>
+<p class="note">Any app that uses the Anthropic SDK can point at the bridge. Text, system prompts, streaming, stop sequences, effort, JSON-schema output and your own tools work: a tool call comes back as a <code>tool_use</code> block, and your app runs the tool and sends the <code>tool_result</code> back. Server tools (web search, code execution), images and prefill are refused with a 400; <code>max_tokens</code> is not enforced. For your own testing on this machine only.</p>
+<p class="note"><b>Settings for your app.</b> The API key is the bridge token. The base URL:</p>
+<ul class="note urls" id="urls"></ul>
+<p class="note">If the app asks for the URL with the version, add <code>/v1</code>. If its “Anthropic” option is fixed to api.anthropic.com, choose its custom or “Anthropic-compatible” option instead: it sends the same requests.</p>
 <div class="code">
 <div><div class="codehead"><b>Python</b><button type="button" data-copy="py">Copy</button></div><pre id="py"></pre></div>
 <div><div class="codehead"><b>curl</b><button type="button" data-copy="sh">Copy</button></div><pre id="sh"></pre></div>
+<div class="wide"><div class="codehead"><b>Python, with a tool</b><button type="button" data-copy="tl">Copy</button></div><pre id="tl"></pre></div>
 </div>
 </div>
 </main>
@@ -148,7 +155,17 @@ function start() {
   const base = location.origin;
   $('py').textContent = `import anthropic\n\nclient = anthropic.Anthropic(\n    base_url="${base}",\n    api_key="${token}",\n)\nmessage = client.messages.create(\n    model="claude-opus-5-5",\n    max_tokens=1024,\n    messages=[{"role": "user", "content": "Hello"}],\n)\nprint(message.content[-1].text)`;
   $('sh').textContent = `curl ${base}/v1/messages \\\n  -H "x-api-key: ${token}" \\\n  -H "anthropic-version: 2023-06-01" \\\n  -H "content-type: application/json" \\\n  -d '{"model": "claude-opus-5-5", "max_tokens": 1024,\n       "messages": [{"role": "user", "content": "Hello"}]}'`;
+  $('tl').textContent = `import anthropic\n\nclient = anthropic.Anthropic(base_url="${base}", api_key="${token}")\ntools = [{\n    "name": "get_weather",\n    "description": "Current weather for a city",\n    "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},\n}]\nmessages = [{"role": "user", "content": "What is the weather in Oslo?"}]\nwhile True:\n    reply = client.messages.create(model="claude-opus-5-5", max_tokens=1024, tools=tools, messages=messages)\n    if reply.stop_reason != "tool_use":\n        break\n    messages.append({"role": "assistant", "content": reply.content})\n    messages.append({"role": "user", "content": [\n        {"type": "tool_result", "tool_use_id": b.id, "content": "4 °C, cloudy"}  # run your tool here\n        for b in reply.content if b.type == "tool_use"\n    ]})\nprint(reply.content[-1].text)`;
+  urls([]);
   clearInterval(timer); refresh(); timer = setInterval(refresh, 3000);
+}
+
+function urls(hosts) {
+  const port = location.port || '8787';
+  const items = [`<li>From this machine: <code>${esc(location.origin)}</code></li>`];
+  for (const h of hosts) items.push(`<li>From another container on the bridge's Docker network: <code>http://${esc(h)}:${esc(port)}</code> (an app that checks endpoints against an allowlist needs <code>${esc(h)}:${esc(port)}</code> on it)</li>`);
+  if (!hosts.length) items.push('<li>From an app in another container: start the bridge with <code>compose.override.yaml</code> (see the README), and the address appears here</li>');
+  $('urls').innerHTML = items.join('');
 }
 
 const headers = () => ({'x-api-key': token, 'content-type': 'application/json', 'anthropic-version': '2023-06-01'});
@@ -158,6 +175,7 @@ async function refresh() {
     const [s, l] = await Promise.all([fetch('/bridge/status', {headers: headers()}), fetch('/bridge/log', {headers: headers()})]);
     if (s.status === 401) { clearInterval(timer); token = ''; try { sessionStorage.removeItem('bridge-token'); } catch (e) {} $('app').hidden = true; $('gate').hidden = false; $('bad').hidden = false; return; }
     const st = await s.json(), lg = await l.json();
+    if ((st.hosts || []).join() !== (refresh.hosts || '')) { refresh.hosts = (st.hosts || []).join(); urls(st.hosts || []); }
     const rl = st.rate_limit;
     const reset = rl && rl.resetsAt ? new Date(rl.resetsAt * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) : null;
     const limit = rl ? `<span class="chip ${rl.status === 'allowed' ? '' : 'warn'}">Limit (${esc(rl.rateLimitType || '')}): <b>${esc(rl.status)}</b>${reset ? `, resets ${esc(reset)}` : ''}</span>` : '<span class="chip">Limit: not known until the first call</span>';

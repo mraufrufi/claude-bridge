@@ -136,6 +136,56 @@ class Tools(unittest.TestCase):
         self.assertIn('<tool_result tool_use_id="toolu_2" is_error="true">\ndown\n</tool_result>', prompt)
 
 
+class Token(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.dir = Path(tempfile.mkdtemp())
+        self.saved = {k: os.environ.pop(k, None) for k in ("CLAUDE_BRIDGE_TOKEN", "CLAUDE_BRIDGE_TOKEN_FILE")}
+        os.environ["CLAUDE_BRIDGE_TOKEN_FILE"] = str(self.dir / "token")
+        self.env_file = self.dir / ".env"
+        self.real = bridge.env_file_value
+        bridge.env_file_value = lambda name: self.real(name, self.env_file)
+
+    def tearDown(self):
+        bridge.env_file_value = self.real
+        for k, v in self.saved.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
+
+    def test_without_a_setting_the_token_file_is_made_once(self):
+        token, source = bridge.load_token()
+        self.assertTrue(token.startswith("cbr-"))
+        self.assertEqual(source, str(self.dir / "token"))
+        self.assertEqual(bridge.load_token()[0], token)
+
+    def test_the_env_file_wins_over_the_token_file(self):
+        bridge.load_token()
+        self.env_file.write_text('CLAUDE_CODE_OAUTH_TOKEN=x\nexport CLAUDE_BRIDGE_TOKEN="my-own-key-1234567"\n')
+        self.assertEqual(bridge.load_token(), ("my-own-key-1234567", "CLAUDE_BRIDGE_TOKEN in .env"))
+
+    def test_the_environment_wins_over_the_env_file(self):
+        self.env_file.write_text("CLAUDE_BRIDGE_TOKEN=from-the-file-123456\n")
+        os.environ["CLAUDE_BRIDGE_TOKEN"] = "from-the-environment-1"
+        self.assertEqual(bridge.load_token()[0], "from-the-environment-1")
+        self.assertFalse((self.dir / "token").exists())
+
+    def test_an_empty_setting_falls_back_to_the_token_file(self):
+        self.env_file.write_text("# CLAUDE_BRIDGE_TOKEN=commented-out-12345\nCLAUDE_BRIDGE_TOKEN=\n")
+        self.assertEqual(bridge.load_token()[1], str(self.dir / "token"))
+
+    def test_a_weak_or_odd_token_is_refused(self):
+        for bad in ("short", "has spaces in it 12345", "dollar$sign-123456789", "x" * 257):
+            os.environ["CLAUDE_BRIDGE_TOKEN"] = bad
+            with self.assertRaises(SystemExit):
+                bridge.load_token()
+
+    def test_new_tokens_are_valid_and_differ(self):
+        a, b = bridge.new_token(), bridge.new_token()
+        self.assertNotEqual(a, b)
+        self.assertEqual(bridge.check_token(a, "test"), a)
+
+
 class Stops(unittest.TestCase):
     def test_a_stop_sequence_split_across_pieces_is_found(self):
         s = bridge.Stopper(["END"])
@@ -272,6 +322,8 @@ class Server(unittest.TestCase):
         try:
             status, _, _ = self.post({"model": "claude-opus-5-5", "max_tokens": 5, "messages": user("x")}, host="claude-bridge:8787")
             self.assertEqual(status, 200)
+            req = urllib.request.Request(self.url + "/bridge/status", headers={"x-api-key": TOKEN})
+            self.assertEqual(json.loads(urllib.request.urlopen(req).read())["hosts"], ["claude-bridge"])
             req = urllib.request.Request(self.url + "/", headers={"host": "claude-bridge:8787"})
             with self.assertRaises(urllib.error.HTTPError) as c:
                 urllib.request.urlopen(req)
