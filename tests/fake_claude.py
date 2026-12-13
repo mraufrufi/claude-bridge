@@ -3,7 +3,8 @@
 
 It replies "echo:<prompt>" in two pieces. A prompt containing LIMIT fails
 like a usage limit; OTHER reports a second model; with --json-schema it
-returns {"answer": 42} as structured output.
+returns {"answer": 42} as structured output, or, for a tools schema, a call
+to the first tool offered when the prompt contains CALL and no tool result yet.
 """
 import json
 import sys
@@ -44,5 +45,12 @@ if "OTHER" in prompt:
     usage["claude-haiku-5-5"] = {"inputTokens": 5, "outputTokens": 1}
 result = {"type": "result", "subtype": "success", "is_error": False, "result": text, "modelUsage": usage}
 if "--json-schema" in args:
-    result["structured_output"] = {"answer": 42}
+    schema = json.loads(args[args.index("--json-schema") + 1])
+    if "tool_calls" in schema["properties"]:
+        items = schema["properties"]["tool_calls"]["items"]
+        first = (items.get("anyOf") or [items])[0]["properties"]["name"]["enum"][0]
+        calls = [{"name": first, "input": {"city": "Paris"}}] if "CALL" in prompt and "<tool_result" not in prompt else []
+        result["structured_output"] = {"text": "Checking." if calls else "echo:" + prompt.split("\n")[-1], "tool_calls": calls}
+    else:
+        result["structured_output"] = {"answer": 42}
 out(result)

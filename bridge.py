@@ -14,9 +14,10 @@ printed at start. The web page at http://127.0.0.1:8787/ sends prompts and
 shows every call; open it with the token after `#`, as printed at start.
 
 Supported: text messages (several turns are given to Claude as a transcript),
-`system`, `stream`, `stop_sequences`, `output_config.effort`, and
-`output_config.format` (JSON schema). Refused with a 400: tools, images,
-documents, and assistant prefill. Not enforced: `max_tokens`. Ignored:
+`system`, `stream`, `stop_sequences`, `output_config.effort`,
+`output_config.format` (JSON schema), and client tools with `tool_choice`
+(answered through structured output, returned as `tool_use` blocks). Refused
+with a 400: server tools, images, documents, and assistant prefill. Not enforced: `max_tokens`. Ignored:
 sampling settings, caching, metadata. Each response says what was ignored in
 the header `x-bridge-ignored`.
 
@@ -45,8 +46,10 @@ MODELS = [("claude-opus-5-5", "Claude Opus 5.5"), ("claude-sonnet-5-5", "Claude 
 DEFAULT_EFFORT = {"claude-opus-5-5": "medium", "claude-haiku-5-5": "medium", "claude-sonnet-5-5": "high"}
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 IGNORED = ("temperature", "top_p", "top_k", "metadata", "cache_control", "service_tier", "thinking", "speed",
-           "inference_geo", "container", "context_management", "mcp_servers", "fallbacks", "betas", "tool_choice")
-KNOWN = {"model", "max_tokens", "messages", "system", "stream", "stop_sequences", "output_config", "tools", *IGNORED}
+           "inference_geo", "container", "context_management", "mcp_servers", "fallbacks", "betas")
+KNOWN = {"model", "max_tokens", "messages", "system", "stream", "stop_sequences", "output_config", "tools", "tool_choice", *IGNORED}
+TOOL_NAME = re.compile(r"^[a-zA-Z0-9_-]{1,128}$")
+HOST_NAME = re.compile(r"^[a-zA-Z0-9]([a-zA-Z0-9.-]{0,251}[a-zA-Z0-9])?$")
 
 
 class Refused(Exception):
@@ -78,6 +81,14 @@ def text_of(content, where: str) -> str:
             parts.append(block.get("text", ""))
         elif kind in ("thinking", "redacted_thinking"):
             continue  # opaque blocks sent back from an earlier reply: nothing to pass on
+        elif kind == "tool_use":
+            parts.append(f'<tool_use id="{block.get("id", "")}" name="{block.get("name", "")}">\n'
+                         f'{json.dumps(block.get("input", {}))}\n</tool_use>')
+        elif kind == "tool_result":
+            inner = block.get("content", "")
+            inner = text_of(inner, f"{where} tool_result") if inner else ""
+            error = ' is_error="true"' if block.get("is_error") else ""
+            parts.append(f'<tool_result tool_use_id="{block.get("tool_use_id", "")}"{error}>\n{inner}\n</tool_result>')
         else:
             raise Refused(400, "invalid_request_error", f"{where}: content blocks of type {kind!r} are not supported by claude-bridge (text only)")
     return "\n".join(parts)
@@ -92,8 +103,6 @@ def plan(body: dict) -> dict:
         raise Refused(400, "invalid_request_error", "model: a model id is required")
     if not isinstance(body.get("max_tokens"), int) or body["max_tokens"] < 1:
         raise Refused(400, "invalid_request_error", "max_tokens: a positive integer is required")
-    if body.get("tools"):
-        raise Refused(400, "invalid_request_error", "tools are not supported by claude-bridge: Claude Code cannot return the API's tool_use blocks faithfully")
     messages = body.get("messages")
     if not isinstance(messages, list) or not messages:
         raise Refused(400, "invalid_request_error", "messages: at least one message is required")
@@ -125,13 +134,88 @@ def plan(body: dict) -> dict:
         if fmt.get("type") != "json_schema" or not isinstance(fmt.get("schema"), dict):
             raise Refused(400, "invalid_request_error", "output_config.format: only {type: json_schema, schema: {...}} is supported")
         schema = fmt["schema"]
-    ignored = sorted(k for k in body if k in IGNORED or k not in KNOWN)
+    ignored = {k for k in body if k in IGNORED or k not in KNOWN}
     notes = ["max_tokens not enforced"]
     if len(turns) > 1:
         notes.append("earlier turns sent as a transcript")
+    tools = offered_tools(body)
+    if body.get("tool_choice") is not None and not body.get("tools"):
+        ignored.add("tool_choice")
+    if tools:
+        if schema:
+            raise Refused(400, "invalid_request_error", "tools and output_config.format in one request are not supported by claude-bridge")
+        schema = tools["schema"]
+        system = (system + "\n\n" if system else "") + tools["prompt"]
+        notes.append("tools answered through structured output")
     return {"model": model, "system": system, "prompt": prompt_of(turns), "stream": bool(body.get("stream")),
-            "stops": stops, "effort": effort, "schema": schema, "ignored": ignored, "notes": notes,
-            "max_tokens": body["max_tokens"]}
+            "stops": stops, "effort": effort, "schema": schema, "tools": tools["names"] if tools else None,
+            "ignored": sorted(ignored), "notes": notes, "max_tokens": body["max_tokens"]}
+
+
+def offered_tools(body: dict) -> dict | None:
+    """The tools a request offers, as a reply schema and a system prompt; None when none are offered.
+
+    Claude Code cannot hand back the API's tool_use blocks, so the reply is
+    structured output of the form {"text": ..., "tool_calls": [{"name", "input"}]},
+    with each tool's input checked against its own input_schema.
+    """
+    tools = body.get("tools") or []
+    if not isinstance(tools, list):
+        raise Refused(400, "invalid_request_error", "tools: must be a list")
+    choice = body.get("tool_choice") or {"type": "auto"}
+    if not isinstance(choice, dict) or choice.get("type") not in ("auto", "any", "tool", "none"):
+        raise Refused(400, "invalid_request_error", "tool_choice.type: must be auto, any, tool, or none")
+    checked, defs = {}, {}
+    for i, t in enumerate(tools):
+        if not isinstance(t, dict):
+            raise Refused(400, "invalid_request_error", f"tools.{i}: must be an object")
+        if t.get("type") not in (None, "custom"):
+            raise Refused(400, "invalid_request_error", f"tools.{i}: server tools ({t.get('type')!r}) are not supported by claude-bridge, only your own tools")
+        name = t.get("name")
+        if not isinstance(name, str) or not TOOL_NAME.match(name):
+            raise Refused(400, "invalid_request_error", f"tools.{i}.name: must match {TOOL_NAME.pattern}")
+        if name in checked:
+            raise Refused(400, "invalid_request_error", f"tools.{i}.name: {name!r} is given twice")
+        schema = t.get("input_schema") or {"type": "object"}
+        if not isinstance(schema, dict) or schema.get("type") != "object":
+            raise Refused(400, "invalid_request_error", f"tools.{i}.input_schema: must be a JSON schema of type object")
+        schema = {k: v for k, v in schema.items() if k != "$schema"}
+        # Definitions move to the root of the reply schema, where their "#/$defs/..." references point.
+        for key in ("$defs", "definitions"):
+            for dname, d in (schema.pop(key, None) or {}).items():
+                if defs.setdefault(key, {}).setdefault(dname, d) != d:
+                    raise Refused(400, "invalid_request_error", f"tools.{i}.input_schema: {key}.{dname} differs from another tool's")
+        checked[name] = {"description": str(t.get("description") or ""), "schema": schema}
+    if not checked or choice["type"] == "none":
+        return None
+    if choice["type"] == "tool":
+        if choice.get("name") not in checked:
+            raise Refused(400, "invalid_request_error", f"tool_choice.name: {choice.get('name')!r} is not among the tools")
+        checked = {choice["name"]: checked[choice["name"]]}
+    calls = [{"type": "object", "additionalProperties": False, "required": ["name", "input"],
+              "properties": {"name": {"type": "string", "enum": [n]}, "input": t["schema"]}} for n, t in checked.items()]
+    array = {"type": "array", "items": calls[0] if len(calls) == 1 else {"anyOf": calls}}
+    if choice["type"] in ("any", "tool"):
+        array["minItems"] = 1
+    if choice.get("disable_parallel_tool_use"):
+        array["maxItems"] = 1
+    schema = {"type": "object", "additionalProperties": False, "required": ["text", "tool_calls"],
+              "properties": {"text": {"type": "string"}, "tool_calls": array}, **defs}
+    lines = ["# Tools", "",
+             "You can call the tools below. The caller runs them and sends each result back in a later message.",
+             'Your reply has two parts: "text", what you say to the user (it may be empty), and "tool_calls",',
+             'the tools to call now, each with its "name" and an "input" that matches its input schema.',
+             "Leave tool_calls empty when you need no tool. Earlier calls appear in the conversation as",
+             "<tool_use> and their results as <tool_result>."]
+    if choice["type"] == "any":
+        lines.append("Call at least one tool in this reply.")
+    elif choice["type"] == "tool":
+        lines.append(f"Call the tool {choice['name']} in this reply.")
+    if choice.get("disable_parallel_tool_use"):
+        lines.append("Call at most one tool in this reply.")
+    lines.append("")
+    lines += [f"- {n}: {t['description']}" if t["description"] else f"- {n}" for n, t in checked.items()]
+    return {"schema": schema, "prompt": "\n".join(lines), "names": list(checked)}
 
 
 def prompt_of(turns: list[tuple[str, str]]) -> str:
@@ -311,14 +395,41 @@ def structured(call: Call, msg: dict) -> dict:
     return msg
 
 
+def tool_reply(call: Call, msg: dict, p: dict) -> dict:
+    """With tools, the structured output becomes a text block and tool_use blocks."""
+    value = (call.result or {}).get("structured_output")
+    if not isinstance(value, dict):
+        raise Refused(500, "api_error", "Claude Code returned no structured output for the tools")
+    said, calls = str(value.get("text") or ""), value.get("tool_calls") or []
+    for c in calls:
+        if not isinstance(c, dict) or c.get("name") not in p["tools"] or not isinstance(c.get("input", {}), dict):
+            raise Refused(500, "api_error", f"Claude Code returned a call to a tool that was not offered: {str(c)[:200]}")
+    stopper = Stopper(p["stops"])
+    said = stopper.feed(said) + stopper.flush()
+    if stopper.hit is not None:
+        calls = []  # the reply ended at the stop sequence, before any call
+    blocks = [b for b in msg["content"] if b.get("type") == "thinking"]
+    if said:
+        blocks.append({"type": "text", "text": said})
+    blocks += [{"type": "tool_use", "id": "toolu_bridge_" + secrets.token_hex(12), "name": c["name"], "input": c.get("input", {})}
+               for c in calls]
+    msg["content"] = blocks
+    msg["stop_reason"] = "stop_sequence" if stopper.hit is not None else "tool_use" if calls else "end_turn"
+    msg["stop_sequence"] = stopper.hit
+    return msg
+
+
 def synthesized(msg: dict):
-    """Stream events for a reply already complete (structured output)."""
+    """Stream events for a reply already complete (structured output, tools)."""
     start = {**msg, "content": [], "stop_reason": None, "stop_sequence": None}
     yield {"type": "message_start", "message": start}
     for i, b in enumerate(msg["content"]):
         if b["type"] == "text":
             yield {"type": "content_block_start", "index": i, "content_block": {"type": "text", "text": ""}}
             yield {"type": "content_block_delta", "index": i, "delta": {"type": "text_delta", "text": b["text"]}}
+        elif b["type"] == "tool_use":
+            yield {"type": "content_block_start", "index": i, "content_block": {**b, "input": {}}}
+            yield {"type": "content_block_delta", "index": i, "delta": {"type": "input_json_delta", "partial_json": json.dumps(b["input"])}}
         else:
             yield {"type": "content_block_start", "index": i, "content_block": b}
         yield {"type": "content_block_stop", "index": i}
@@ -355,8 +466,8 @@ def stop_filtered(events, p: dict):
 # ---------------------------------------------------------------------------
 
 class Bridge:
-    def __init__(self, token: str, parallel: int, timeout: float):
-        self.token, self.timeout = token, timeout
+    def __init__(self, token: str, parallel: int, timeout: float, hosts: tuple[str, ...] = ()):
+        self.token, self.timeout, self.hosts = token, timeout, hosts
         self.slots = threading.BoundedSemaphore(parallel)
         self.parallel = parallel
         self.log = collections.deque(maxlen=200)
@@ -393,18 +504,20 @@ class Handler(BaseHTTPRequestHandler):
     def refuse(self, r: Refused, headers: dict | None = None):
         self.send_json(r.status, error_body(r.kind, r.message), headers)
 
-    def local_host(self) -> bool:
-        """Only requests addressed to this machine by name: no DNS rebinding."""
-        host = (self.headers.get("host") or "").rsplit(":", 1)[0].strip("[]")
-        return host in ("127.0.0.1", "localhost", "::1")
+    def local_host(self, extra: bool = False) -> bool:
+        """Only requests addressed to this machine by name: no DNS rebinding.
+        With extra, also the names given with --allow-host (another container's name for the bridge)."""
+        host = (self.headers.get("host") or "").rsplit(":", 1)[0].strip("[]").lower()
+        return host in ("127.0.0.1", "localhost", "::1") or extra and host in self.bridge.hosts
 
     def authorized(self) -> bool:
         key = self.headers.get("x-api-key") or (self.headers.get("authorization") or "").removeprefix("Bearer ").strip()
         return bool(key) and secrets.compare_digest(key, self.bridge.token)
 
     def guard(self) -> bool:
-        if not self.local_host():
-            self.refuse(Refused(403, "permission_error", "requests must be addressed to 127.0.0.1 or localhost"))
+        if not self.local_host(extra=True):
+            names = ", ".join(("127.0.0.1", "localhost", *self.bridge.hosts))
+            self.refuse(Refused(403, "permission_error", f"requests must be addressed to one of: {names}"))
             return False
         if not self.authorized():
             self.refuse(Refused(401, "authentication_error", "invalid x-api-key: use the bridge token (~/.config/claude-bridge/token)"))
@@ -494,14 +607,16 @@ class Handler(BaseHTTPRequestHandler):
                 msg = refused_message(call, events) if call.refusal() and not has_text else assemble(events, p)
                 if call.refusal():
                     msg.update(stop_reason="refusal", stop_details=call.refusal())
-                if p["schema"] and not call.refusal():
+                if p["tools"] and not call.refusal():
+                    msg = tool_reply(call, msg, p)
+                elif p["schema"] and not call.refusal():
                     msg = structured(call, msg)
                 if p["stream"]:
                     self.send_events(synthesized(msg), headers)
                 else:
                     self.send_json(200, msg, headers)
                 entry.update(status="refusal" if msg.get("stop_reason") == "refusal" else "ok",
-                             reply=text(msg)[:300] or str(msg.get("stop_details") or ""), usage=msg.get("usage"))
+                             reply=summary(msg)[:300] or str(msg.get("stop_details") or ""), usage=msg.get("usage"))
         except Refused as r:
             entry.update(status=f"error {r.status}", reply=r.message)
             if not getattr(self, "streaming", False):
@@ -575,6 +690,12 @@ def text(msg: dict) -> str:
     return "".join(b.get("text", "") for b in msg.get("content", []) if b.get("type") == "text")
 
 
+def summary(msg: dict) -> str:
+    """The reply's text and the tools it calls, for the log."""
+    calls = [b["name"] for b in msg.get("content", []) if b.get("type") == "tool_use"]
+    return text(msg) + (f" [tool_use: {', '.join(calls)}]" if calls else "")
+
+
 def token_file() -> Path:
     return Path(os.environ.get("CLAUDE_BRIDGE_TOKEN_FILE", Path.home() / ".config" / "claude-bridge" / "token"))
 
@@ -590,8 +711,21 @@ def load_token() -> str:
     return token
 
 
-def serve(port: int, parallel: int, timeout: float, token: str | None = None, host: str = "127.0.0.1") -> ThreadingHTTPServer:
-    bridge = Bridge(token or load_token(), parallel, timeout)
+def allowed_hosts(names: list[str]) -> tuple[str, ...]:
+    """Extra host names API requests may be addressed to: plain names, no wildcards."""
+    out = []
+    for n in (x.strip().lower() for name in names for x in name.split(",")):
+        if not n:
+            continue
+        if not HOST_NAME.match(n):
+            raise SystemExit(f"--allow-host: {n!r} is not a host name")
+        out.append(n)
+    return tuple(out)
+
+
+def serve(port: int, parallel: int, timeout: float, token: str | None = None, host: str = "127.0.0.1",
+          hosts: tuple[str, ...] = ()) -> ThreadingHTTPServer:
+    bridge = Bridge(token or load_token(), parallel, timeout, hosts)
     handler = type("BoundHandler", (Handler,), {"bridge": bridge})
     server = ThreadingHTTPServer((host, port), handler)
     server.daemon_threads = True
@@ -606,12 +740,17 @@ def main():
                     help="0.0.0.0 only inside a container whose port is published on 127.0.0.1")
     ap.add_argument("--parallel", type=int, default=2, help="Claude Code calls at once (they share your subscription's limits)")
     ap.add_argument("--timeout", type=float, default=600, help="seconds before a call is stopped")
+    ap.add_argument("--allow-host", action="append", default=[os.environ.get("CLAUDE_BRIDGE_ALLOW_HOSTS", "")],
+                    help="another host name API calls may use, such as the bridge's container name for an "
+                         "application in another container (repeatable; also CLAUDE_BRIDGE_ALLOW_HOSTS, comma-separated)")
     args = ap.parse_args()
-    server = serve(args.port, args.parallel, args.timeout, host=args.host)
+    server = serve(args.port, args.parallel, args.timeout, host=args.host, hosts=allowed_hosts(args.allow_host))
     url = f"http://127.0.0.1:{args.port}"
     print(f"claude-bridge on {url}  (page: {url}/#{server.bridge.token})\n"
           f"  ANTHROPIC_BASE_URL={url}\n  ANTHROPIC_API_KEY={server.bridge.token}\n"
           f"  for your own testing on this machine only", flush=True)
+    if server.bridge.hosts:
+        print(f"  API calls also accepted for: {', '.join(server.bridge.hosts)}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

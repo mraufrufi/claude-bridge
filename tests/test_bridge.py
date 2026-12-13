@@ -54,7 +54,7 @@ class Plan(unittest.TestCase):
         self.assertTrue(p["prompt"].endswith("Write only the reply."))
 
     def test_what_cannot_be_faithful_is_refused(self):
-        self.refused(self.body(tools=[{"name": "x", "input_schema": {}}]), "tools are not supported")
+        self.refused(self.body(tools=[{"type": "web_search_20250305", "name": "web_search"}]), "server tools")
         self.refused(self.body(messages=[{"role": "user", "content": [{"type": "image", "source": {}}]}]), "'image'")
         self.refused(self.body(messages=user("a") + [{"role": "assistant", "content": "pre"}]), "prefill")
         self.refused(self.body(max_tokens=0), "max_tokens")
@@ -73,6 +73,67 @@ class Plan(unittest.TestCase):
         env = bridge.environment()
         self.assertEqual(env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1")
         self.assertNotIn("ANTHROPIC_API_KEY", env)
+
+
+class Tools(unittest.TestCase):
+    WEATHER = {"name": "weather", "description": "Weather for a city",
+               "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}
+    TIME = {"name": "time", "input_schema": {"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object",
+                                             "properties": {"zone": {"$ref": "#/$defs/zone"}}, "$defs": {"zone": {"type": "string"}}}}
+
+    def body(self, **kw):
+        return {"model": "claude-opus-5-5", "max_tokens": 100, "messages": user("hi"), "tools": [self.WEATHER, self.TIME], **kw}
+
+    def refused(self, body, words):
+        with self.assertRaises(bridge.Refused) as c:
+            bridge.plan(body)
+        self.assertEqual(c.exception.status, 400)
+        self.assertIn(words, c.exception.message)
+
+    def test_tools_become_a_reply_schema_and_a_system_prompt(self):
+        p = bridge.plan(self.body(system="be brief"))
+        self.assertEqual(p["tools"], ["weather", "time"])
+        calls = p["schema"]["properties"]["tool_calls"]
+        self.assertEqual([c["properties"]["name"]["enum"] for c in calls["items"]["anyOf"]], [["weather"], ["time"]])
+        self.assertEqual(calls["items"]["anyOf"][0]["properties"]["input"], self.WEATHER["input_schema"])
+        self.assertNotIn("minItems", calls)
+        # definitions move to the root, where "#/$defs/zone" points; $schema is dropped
+        self.assertEqual(p["schema"]["$defs"], {"zone": {"type": "string"}})
+        self.assertNotIn("$schema", calls["items"]["anyOf"][1]["properties"]["input"])
+        self.assertTrue(p["system"].startswith("be brief\n\n# Tools"))
+        self.assertIn("- weather: Weather for a city", p["system"])
+        self.assertIn("tools answered through structured output", p["notes"])
+
+    def test_tool_choice(self):
+        p = bridge.plan(self.body(tool_choice={"type": "any", "disable_parallel_tool_use": True}))
+        calls = p["schema"]["properties"]["tool_calls"]
+        self.assertEqual((calls["minItems"], calls["maxItems"]), (1, 1))
+        p = bridge.plan(self.body(tool_choice={"type": "tool", "name": "time"}))
+        self.assertEqual(p["tools"], ["time"])
+        self.assertEqual(p["schema"]["properties"]["tool_calls"]["items"]["properties"]["name"]["enum"], ["time"])
+        p = bridge.plan(self.body(tool_choice={"type": "none"}))
+        self.assertIsNone(p["tools"])
+        self.assertIsNone(p["schema"])
+        self.assertEqual(bridge.plan({**self.body(), "tools": [], "tool_choice": {"type": "auto"}})["ignored"], ["tool_choice"])
+
+    def test_bad_tools_are_refused(self):
+        self.refused(self.body(tool_choice={"type": "tool", "name": "nope"}), "not among the tools")
+        self.refused(self.body(tool_choice={"type": "sometimes"}), "tool_choice.type")
+        self.refused(self.body(tools=[self.WEATHER, self.WEATHER]), "given twice")
+        self.refused(self.body(tools=[{"name": "bad name"}]), "tools.0.name")
+        self.refused(self.body(tools=[{"name": "x", "input_schema": {"type": "string"}}]), "type object")
+        self.refused(self.body(output_config={"format": {"type": "json_schema", "schema": {"type": "object"}}}), "output_config.format")
+
+    def test_tool_use_and_results_in_the_history(self):
+        msgs = [{"role": "user", "content": "weather?"},
+                {"role": "assistant", "content": [{"type": "text", "text": "Checking."},
+                                                  {"type": "tool_use", "id": "toolu_1", "name": "weather", "input": {"city": "Oslo"}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": [{"type": "text", "text": "4C"}]},
+                                             {"type": "tool_result", "tool_use_id": "toolu_2", "content": "down", "is_error": True}]}]
+        prompt = bridge.plan(self.body(messages=msgs))["prompt"]
+        self.assertIn('<tool_use id="toolu_1" name="weather">\n{"city": "Oslo"}\n</tool_use>', prompt)
+        self.assertIn('<tool_result tool_use_id="toolu_1">\n4C\n</tool_result>', prompt)
+        self.assertIn('<tool_result tool_use_id="toolu_2" is_error="true">\ndown\n</tool_result>', prompt)
 
 
 class Stops(unittest.TestCase):
@@ -165,10 +226,36 @@ class Server(unittest.TestCase):
             self.client.messages.create(model="claude-opus-5-5", max_tokens=100, messages=user("OTHER"))
         self.assertIn("not only claude-opus-5-5", str(c.exception))
 
-    def test_tools_are_a_bad_request(self):
+    TOOL = {"name": "weather", "description": "d", "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}}
+
+    def test_a_tool_call_through_the_sdk(self):
+        m = self.client.messages.create(model="claude-opus-5-5", max_tokens=100, messages=user("CALL weather"), tools=[self.TOOL])
+        self.assertEqual(m.stop_reason, "tool_use")
+        self.assertEqual([b.type for b in m.content], ["thinking", "text", "tool_use"])
+        call = m.content[-1]
+        self.assertEqual((call.name, call.input), ("weather", {"city": "Paris"}))
+        self.assertTrue(call.id.startswith("toolu_bridge_"))
+        # the result goes back, and the reply is text
+        m = self.client.messages.create(model="claude-opus-5-5", max_tokens=100, tools=[self.TOOL], messages=[
+            {"role": "user", "content": "CALL weather"}, {"role": "assistant", "content": m.content},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call.id, "content": "sunny"}]}])
+        self.assertEqual(m.stop_reason, "end_turn")
+        self.assertEqual(m.content[-1].type, "text")
+
+    def test_a_tool_call_streamed_through_the_sdk(self):
+        with self.client.messages.stream(model="claude-opus-5-5", max_tokens=100, messages=user("CALL weather"), tools=[self.TOOL]) as s:
+            final = s.get_final_message()
+        self.assertEqual(final.stop_reason, "tool_use")
+        self.assertEqual(final.content[-1].input, {"city": "Paris"})
+
+    def test_no_tool_needed_is_a_text_reply(self):
+        m = self.client.messages.create(model="claude-opus-5-5", max_tokens=100, messages=user("hello"), tools=[self.TOOL])
+        self.assertEqual((m.stop_reason, m.content[-1].text), ("end_turn", "echo:hello"))
+
+    def test_server_tools_are_a_bad_request(self):
         with self.assertRaises(anthropic.BadRequestError):
             self.client.messages.create(model="claude-opus-5-5", max_tokens=100, messages=user("x"),
-                                        tools=[{"name": "t", "description": "d", "input_schema": {"type": "object"}}])
+                                        tools=[{"type": "web_search_20250305", "name": "web_search"}])
 
     def test_models_list(self):
         ids = [m.id for m in self.client.models.list()]
@@ -179,6 +266,24 @@ class Server(unittest.TestCase):
         self.assertEqual((status, body["error"]["type"]), (401, "authentication_error"))
         status, body, _ = self.post({"model": "m", "max_tokens": 1, "messages": user("x")}, host="evil.example:80")
         self.assertEqual((status, body["error"]["type"]), (403, "permission_error"))
+
+    def test_an_allowed_host_name_reaches_the_api_but_not_the_page(self):
+        self.server.bridge.hosts = ("claude-bridge",)
+        try:
+            status, _, _ = self.post({"model": "claude-opus-5-5", "max_tokens": 5, "messages": user("x")}, host="claude-bridge:8787")
+            self.assertEqual(status, 200)
+            req = urllib.request.Request(self.url + "/", headers={"host": "claude-bridge:8787"})
+            with self.assertRaises(urllib.error.HTTPError) as c:
+                urllib.request.urlopen(req)
+            self.assertEqual(c.exception.code, 403)
+            c.exception.close()
+        finally:
+            self.server.bridge.hosts = ()
+
+    def test_allowed_host_names_are_plain_names(self):
+        self.assertEqual(bridge.allowed_hosts(["", "Claude-Bridge, other.local"]), ("claude-bridge", "other.local"))
+        with self.assertRaises(SystemExit):
+            bridge.allowed_hosts(["*.example"])
 
     def test_headers_say_what_was_ignored(self):
         status, body, headers = self.post({"model": "claude-opus-5-5", "max_tokens": 5, "messages": user("x"), "temperature": 1})

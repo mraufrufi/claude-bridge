@@ -1,0 +1,19 @@
+# For an application that runs in another Docker container on this machine.
+# There 127.0.0.1 is the container itself, so it reaches the bridge by name on
+# a shared Docker network instead: http://claude-bridge:8787
+#
+#   cp compose.override.example.yaml compose.override.yaml   # never committed
+#   # set the application's network name below (docker network ls)
+#   docker compose up -d
+#
+# The bridge then also accepts API calls addressed to "claude-bridge". Its port
+# stays published on the host's 127.0.0.1 only, and every call still needs the token.
+services:
+  bridge:
+    environment:
+      - CLAUDE_BRIDGE_ALLOW_HOSTS=claude-bridge
+    networks: [default, app]
+networks:
+  app:
+    external: true
+    name: my-app_default
